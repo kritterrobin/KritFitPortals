@@ -4910,6 +4910,12 @@ window._gStripeConnect = async (btn) => {
   }
 };
 
+// Giving, changing and taking away access go through the server (gymAccess): it also writes the gym into the PERSON's row, which this page may not touch
+async function _gAccessCall(data) {
+  const { getFunctions, httpsCallable } = await import('https://www.gstatic.com/firebasejs/10.12.0/firebase-functions.js');
+  return (await httpsCallable(getFunctions(app), 'gymAccess')({ gymId: _gymId, ...data })).data;
+}
+
 window._gGrantAccess = () => {
   const roleOpts = ['manager','finance','instructor','front_desk','custom']
     .map(r => `<option value="${r}">${_ROLE_LABELS[r]}</option>`).join('');
@@ -4936,42 +4942,18 @@ window._gGrantAccess = () => {
   `, async () => {
     const handle = document.getElementById('gac-handle').value.trim().replace(/^@/,'');
     const role   = document.getElementById('gac-role').value;
-    if (!handle) { alert('Handle is required.'); return; }
+    if (!handle) { toast('Type their KritFit handle.'); return; }
     const btn = document.getElementById('g-modal-save');
-    btn.disabled = true; btn.textContent = 'Looking up…';
+    btn.disabled = true; btn.textContent = 'Saving…';
     try {
-      // Look up UID from handle
-      const {getDoc:gd2,doc:d2,updateDoc:ud2,setDoc:sd2,serverTimestamp:st2,arrayUnion:au2} =
-        await import('https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js');
-      const handleSnap = await gd2(d2(db,'usernames',handle));
-      if (!handleSnap.exists()) { btn.disabled=false; btn.textContent='SAVE'; alert(`@${handle} not found. Check the handle and try again.`); return; }
-      const targetUid = handleSnap.data().uid;
-      if (targetUid === _authUid) { btn.disabled=false; btn.textContent='SAVE'; alert('You already have master access.'); return; }
-
-      // Build permission set
-      let perms = {};
-      if (role === 'custom') {
-        [...document.querySelectorAll('.gac-perm-chk:checked')].forEach(c => { perms[c.value] = true; });
-      } else {
-        perms = { ..._ROLE_PERMS[role] };
-      }
-
-      // Get their display name
-      const regSnap = await gd2(d2(db,'user_registry',targetUid));
-      const regData = regSnap.exists() ? regSnap.data() : {};
-      const puData  = { role, perms, handle, name: regData.displayName||handle,
-        email: regData.email||'', addedBy:_authUid, addedAt: st2() };
-
-      // Write portalUsers entry
-      await sd2(d2(db,'gyms',_gymId,'portalUsers',targetUid), puData);
-      // Mirror to user_registry so their portal detects this gym
-      await ud2(d2(db,'user_registry',targetUid), { delegatedGymIds: au2(_gymId) });
-
-      _gymPortalUsers = [..._gymPortalUsers.filter(u=>u.uid!==targetUid), { uid:targetUid, ...puData }];
+      const perms = {};
+      if (role === 'custom') document.querySelectorAll('.gac-perm-chk:checked').forEach(c => { perms[c.value] = true; });
+      const r = await _gAccessCall({ op: 'give', handle, role, perms });
+      _gymPortalUsers = [..._gymPortalUsers.filter(u=>u.uid!==r.uid), { uid:r.uid, role:r.role, perms:r.perms, handle:r.handle, name:r.name, addedBy:_authUid }];
       _gdRenderPortalUsers();
       _gModalClose();
-      alert(`Access granted to @${handle} as ${_ROLE_LABELS[role]}.`);
-    } catch(e) { console.error('[Access] grant:', e); btn.disabled=false; btn.textContent='SAVE'; alert('Error: '+e.message); }
+      toast(`Access given to @${r.handle} as ${_ROLE_LABELS[r.role]}. They find this gym when they open Portals.`);
+    } catch(e) { console.error('[Access] give:', e); btn.disabled=false; btn.textContent='SAVE'; toast(e.message); }
   });
   setTimeout(() => _gAccessRoleChange(), 50);
 };
@@ -5003,28 +4985,29 @@ window._gChangeRole = (uid, name) => {
     </div>
   `, async () => {
     const role = document.getElementById('gcr-role').value;
-    const perms = role === 'custom' ? (current.perms||{}) : { ..._ROLE_PERMS[role] };
     const btn = document.getElementById('g-modal-save');
     btn.disabled = true; btn.textContent = 'Saving…';
     try {
-      const {updateDoc:ud2,doc:d2} = await import('https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js');
-      await ud2(d2(db,'gyms',_gymId,'portalUsers',uid), { role, perms });
-      _gymPortalUsers = _gymPortalUsers.map(u => u.uid===uid ? {...u,role,perms} : u);
+      const r = await _gAccessCall({ op: 'role', uid, role, perms: _ROLE_PERMS[current.role] && current.role !== 'custom' ? _ROLE_PERMS[current.role] : (current.perms || {}) });
+      _gymPortalUsers = _gymPortalUsers.map(u => u.uid===uid ? { ...u, role:r.role, perms:r.perms } : u);
       _gdRenderPortalUsers();
       _gModalClose();
-    } catch(e) { console.error('[Access] change role:', e); btn.disabled=false; btn.textContent='SAVE'; }
+    } catch(e) { console.error('[Access] change role:', e); btn.disabled=false; btn.textContent='SAVE'; toast(e.message); }
   });
 };
 
-window._gRevokeAccess = async (uid, name) => {
-  if (!confirm(`Revoke portal access for ${name}? They will no longer be able to sign in to this portal.`)) return;
-  try {
-    const {deleteDoc,doc:d2,updateDoc:ud2,arrayRemove:ar2} = await import('https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js');
-    await deleteDoc(d2(db,'gyms',_gymId,'portalUsers',uid));
-    await ud2(d2(db,'user_registry',uid), { delegatedGymIds: ar2(_gymId) });
-    _gymPortalUsers = _gymPortalUsers.filter(u => u.uid !== uid);
-    _gdRenderPortalUsers();
-  } catch(e) { console.error('[Access] revoke:', e); alert('Error: '+e.message); }
+window._gRevokeAccess = (uid, name) => {
+  _gOpenModal('TAKE AWAY ACCESS', `<p style="font-size:16px;line-height:1.5;margin:0">${_sbEsc(name)} will no longer be able to open this gym in Portals.</p>`, async () => {
+    const btn = document.getElementById('g-modal-save');
+    btn.disabled = true; btn.textContent = 'Saving…';
+    try {
+      await _gAccessCall({ op: 'take', uid });
+      _gymPortalUsers = _gymPortalUsers.filter(u => u.uid !== uid);
+      _gdRenderPortalUsers();
+      _gModalClose();
+    } catch(e) { console.error('[Access] take away:', e); btn.disabled=false; btn.textContent='TAKE IT AWAY'; toast(e.message); }
+  });
+  document.getElementById('g-modal-save').textContent = 'TAKE IT AWAY';
 };
 
 // ══════════════════════════════════════════════════════
