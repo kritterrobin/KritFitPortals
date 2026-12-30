@@ -2206,6 +2206,7 @@ window._doSignOut = async () => {
 // ── Owner hash (SHA-256 of richardson.christopher@gmail.com) ──
 // ── Auth state ─────────────────────────────────────────
 onAuthStateChanged(auth, async user => {
+  document.getElementById('portal-badge').textContent = '—';   // the name at the top belongs to whoever was signed in before; somebody without a portal kept seeing it
   if (!user) {
     _authUid = null;
     _detectedPortals = [];
